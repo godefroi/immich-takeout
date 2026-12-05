@@ -7,7 +7,7 @@ It's a single-file C# app, so there's no project to build.
 ## Requirements
 
 - .NET 10 SDK or later (for `dotnet run <file>.cs`)
-- An Immich API key with `asset.upload` permission (plus `asset.update` if you want live photos linked to stills already on the server)
+- An Immich API key with `asset.upload` permission (plus `asset.update` if you want live photos linked to stills already on the server). `find-dupes` needs `asset.read`; `remove-dupes` needs `asset.read` and `asset.delete`.
 
 ## Usage
 
@@ -19,6 +19,16 @@ dotnet run analyze-takeout.cs -- analyze https://immich.example.com results.csv 
 
 # Pass 2: upload the rows marked missing (rerunnable; Ctrl+C stops after the current file).
 dotnet run analyze-takeout.cs -- upload https://immich.example.com results.csv
+```
+
+If the upload created lower-quality copies of photos Immich already had (see [Duplicates](#duplicates)):
+
+```powershell
+# List them (read-only). Review dupes.csv; delete any line you want to keep.
+dotnet run analyze-takeout.cs -- find-dupes https://immich.example.com results.csv dupes.csv
+
+# Move the listed assets to Immich's trash.
+dotnet run analyze-takeout.cs -- remove-dupes https://immich.example.com dupes.csv results.csv
 ```
 
 Pass every part of a multi-part export to `analyze` in one run. Takeout sometimes puts a photo's `.json` sidecar in a different part from the photo itself.
@@ -35,7 +45,7 @@ Pass every part of a multi-part export to `analyze` in one run. Takeout sometime
 
 | Column | Meaning |
 |---|---|
-| `Status` | `present`, `missing`, `trashed`, `unsupported-format`, `uploaded`, `upload-failed`, `link-failed` |
+| `Status` | `present`, `missing`, `trashed`, `unsupported-format`, `uploaded`, `upload-failed`, `link-failed`, `duplicate-trashed` |
 | `Zip`, `Entry` | Which zip the file is in and its path inside that zip |
 | `Size`, `Sha1` | Uncompressed size and hex SHA1 |
 | `TakenAt` | Date sent to Immich as `fileCreatedAt` and `fileModifiedAt` |
@@ -64,6 +74,16 @@ When both halves are already in Immich, they're left as they are.
 Pixel motion photos carry their video inside the `.jpg`, which Immich handles on its own, so they need no pairing.
 
 If an upload is interrupted between the two halves, the uploaded video stays hidden until the next `upload` run links it.
+
+### Duplicates
+
+If Google Photos backed up with Storage Saver, Takeout gives you recompressed JPEGs: same pixel dimensions and EXIF, lower quality, a different checksum. If Immich already had the originals (from the phone app, say), `upload` adds the Takeout copies alongside them.
+
+**find-dupes** fetches every image from `POST /api/search/metadata` and checks each asset that `upload` created (`Status` `uploaded` in the results CSV). It's a duplicate when exactly one other asset with the same owner has the same original filename, EXIF width and height, and EXIF capture time, and that asset's file is larger. Assets missing any of those EXIF fields never match. The output CSV has one row per duplicate: the Takeout asset to remove, the asset kept, the filename, the capture time and both sizes. The skipped counts are printed: `no-match`, `ambiguous` (more than one candidate), `not-smaller`, `no-exif-key`.
+
+It only considers images, and it skips live photo halves (rows with a `LivePair`), because trashing one half would orphan or permanently hide the other. Edited copies (`-edited.jpg`) have a different filename, so they never match.
+
+**remove-dupes** sends the `TakeoutAssetId`s to `DELETE /api/assets` with `force=false`, so they go to Immich's trash and can be restored from there until it's emptied. Before that, it drops any row whose asset isn't an `uploaded` row in the results CSV, or whose kept copy is no longer on the server. Trashed rows are marked `duplicate-trashed` in the results CSV.
 
 ## Caveats
 
