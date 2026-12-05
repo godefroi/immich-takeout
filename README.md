@@ -7,7 +7,7 @@ It's a single-file C# app, so there's no project to build.
 ## Requirements
 
 - .NET 10 SDK or later (for `dotnet run <file>.cs`)
-- An Immich API key with `asset.upload` permission (plus `asset.update` if you want live photos linked to stills already on the server). `find-dupes` needs `asset.read`; `remove-dupes` needs `asset.read` and `asset.delete`.
+- An Immich API key with `asset.upload` permission (plus `asset.update` if you want live photos linked to stills already on the server). `find-dupes` needs `asset.read` and access to `GET /api/users/me`; `remove-dupes` also needs `asset.delete`.
 
 ## Usage
 
@@ -21,14 +21,14 @@ dotnet run analyze-takeout.cs -- analyze https://immich.example.com results.csv 
 dotnet run analyze-takeout.cs -- upload https://immich.example.com results.csv
 ```
 
-If the upload created lower-quality copies of photos Immich already had (see [Duplicates](#duplicates)):
+If the upload created lower-quality copies of photos Immich already had (see [Duplicates](#duplicates)), these work on the key owner's whole library and don't need the results CSV:
 
 ```powershell
 # List them (read-only). Review dupes.csv; delete any line you want to keep.
-dotnet run analyze-takeout.cs -- find-dupes https://immich.example.com results.csv dupes.csv
+dotnet run analyze-takeout.cs -- find-dupes https://immich.example.com dupes.csv
 
 # Move the listed assets to Immich's trash.
-dotnet run analyze-takeout.cs -- remove-dupes https://immich.example.com dupes.csv results.csv
+dotnet run analyze-takeout.cs -- remove-dupes https://immich.example.com dupes.csv
 ```
 
 Pass every part of a multi-part export to `analyze` in one run. Takeout sometimes puts a photo's `.json` sidecar in a different part from the photo itself.
@@ -45,7 +45,7 @@ Pass every part of a multi-part export to `analyze` in one run. Takeout sometime
 
 | Column | Meaning |
 |---|---|
-| `Status` | `present`, `missing`, `trashed`, `unsupported-format`, `uploaded`, `upload-failed`, `link-failed`, `duplicate-trashed` |
+| `Status` | `present`, `missing`, `trashed`, `unsupported-format`, `uploaded`, `upload-failed`, `link-failed` |
 | `Zip`, `Entry` | Which zip the file is in and its path inside that zip |
 | `Size`, `Sha1` | Uncompressed size and hex SHA1 |
 | `TakenAt` | Date sent to Immich as `fileCreatedAt` and `fileModifiedAt` |
@@ -79,11 +79,13 @@ If an upload is interrupted between the two halves, the uploaded video stays hid
 
 If Google Photos backed up with Storage Saver, Takeout gives you recompressed JPEGs: same pixel dimensions and EXIF, lower quality, a different checksum. If Immich already had the originals (from the phone app, say), `upload` adds the Takeout copies alongside them.
 
-**find-dupes** fetches every image from `POST /api/search/metadata` and checks each asset that `upload` created (`Status` `uploaded` in the results CSV). It's a duplicate when exactly one other asset with the same owner has the same original filename, EXIF width and height, and EXIF capture time, and that asset's file is larger. Assets missing any of those EXIF fields never match. The output CSV has one row per duplicate: the Takeout asset to remove, the asset kept, the filename, the capture time and both sizes. The skipped counts are printed: `no-match`, `ambiguous` (more than one candidate), `not-smaller`, `no-exif-key`.
+**find-dupes** fetches every image from `POST /api/search/metadata` and keeps the ones owned by the key's user (`GET /api/users/me`), since the search also returns partners' photos. It groups them by original filename, EXIF width and height, and EXIF capture time; assets missing any of those never group. A group of exactly two with different file sizes is a duplicate, and the smaller one is listed for removal. It doesn't matter how or when either copy got into Immich. The output CSV has one row per duplicate: the asset to remove, the asset kept, the filename, the capture time, both sizes and `ThumbDistance`.
 
-It only considers images, and it skips live photo halves (rows with a `LivePair`), because trashing one half would orphan or permanently hide the other. Edited copies (`-edited.jpg`) have a different filename, so they never match.
+`ThumbDistance` is a gut check that the two really are the same picture. It compares the [thumbhash](https://evanw.github.io/thumbhash/) Immich stores for each asset, a ~25-byte blurred version of the image, by the RMS difference of its decoded colour coefficients. On one library, 1,099 Storage Saver pairs scored a median of 0.003 and at most 0.013 (the colour shift from Google's re-encode), while random pairs of photos scored a median of 0.044. Pairs above 0.02, or whose hashes couldn't be compared (left blank), are counted in the output. The CSV is sorted least similar first, so check the top rows in Immich before removing. It's informational only: nothing is filtered on it, and a burst shot a second apart would pass.
 
-**remove-dupes** sends the `TakeoutAssetId`s to `DELETE /api/assets` with `force=false`, so they go to Immich's trash and can be restored from there until it's emptied. Before that, it drops any row whose asset isn't an `uploaded` row in the results CSV, or whose kept copy is no longer on the server. Trashed rows are marked `duplicate-trashed` in the results CSV.
+These groups are skipped and counted: `ambiguous` (three or more copies), `same-size` (equal or unknown sizes), `edited` (the smaller copy is an Immich edit) and `live-photo` (the smaller copy is a live photo still, and trashing it would strand its motion video). Only images are considered. Google's `-edited.jpg` copies have a different filename, so they never group with the original.
+
+**remove-dupes** runs the same match against the library as it is now and sends the `RemoveAssetId` of every CSV row it still agrees with to `DELETE /api/assets` with `force=false`. The assets go to Immich's trash and can be restored from there until it's emptied. Rows it no longer agrees with, such as a kept copy that has since been deleted or a pair you edited by hand, are skipped and printed.
 
 ## Caveats
 

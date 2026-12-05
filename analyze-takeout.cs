@@ -3,16 +3,16 @@
 //   $env:IMMICH_API_KEY = '...'
 //   dotnet run analyze-takeout.cs -- analyze <immich-url> <results.csv> <takeout.zip> [more parts...]
 //   dotnet run analyze-takeout.cs -- upload  <immich-url> <results.csv>
-//   dotnet run analyze-takeout.cs -- find-dupes   <immich-url> <results.csv> <dupes.csv>
-//   dotnet run analyze-takeout.cs -- remove-dupes <immich-url> <dupes.csv> <results.csv>
+//   dotnet run analyze-takeout.cs -- find-dupes   <immich-url> <dupes.csv>
+//   dotnet run analyze-takeout.cs -- remove-dupes <immich-url> <dupes.csv>
 //   dotnet run analyze-takeout.cs -- selftest
 //
 // analyze streams every file out of the zip(s) to hash it; nothing is extracted to disk.
 // upload streams each "missing" / "upload-failed" / "link-failed" row from its zip straight to
 // Immich, linking live photo stills to their motion videos, and rewrites the CSV as it goes,
 // so it can be stopped (Ctrl+C) and rerun.
-// find-dupes lists uploaded photos that Immich already had as a larger copy (Storage Saver
-// recompressions); remove-dupes moves the listed ones to Immich's trash. See README.md.
+// find-dupes looks through the key owner's Immich library for photos stored twice, once as a
+// smaller recompressed copy (Storage Saver); remove-dupes moves the listed copies to the trash. See README.md.
 #:property PublishAot=false
 
 using System.Diagnostics;
@@ -24,10 +24,10 @@ using System.Text;
 using System.Text.Json;
 
 if (args is ["selftest"]) { SelfTest(); return 0; }
-if (args is not (["analyze", _, _, _, ..] or ["upload", _, _] or ["find-dupes" or "remove-dupes", _, _, _]))
+if (args is not (["analyze", _, _, _, ..] or ["upload" or "find-dupes" or "remove-dupes", _, _]))
 {
     Console.Error.WriteLine("usage: analyze <immich-url> <results.csv> <takeout.zip>... | upload <immich-url> <results.csv>"
-        + " | find-dupes <immich-url> <results.csv> <dupes.csv> | remove-dupes <immich-url> <dupes.csv> <results.csv> | selftest");
+        + " | find-dupes <immich-url> <dupes.csv> | remove-dupes <immich-url> <dupes.csv> | selftest");
     return 2;
 }
 var apiKey = Environment.GetEnvironmentVariable("IMMICH_API_KEY");
@@ -36,6 +36,9 @@ if (string.IsNullOrEmpty(apiKey)) { Console.Error.WriteLine("Set the IMMICH_API_
 using var http = new HttpClient { BaseAddress = new Uri(args[1].TrimEnd('/') + "/api/"), Timeout = TimeSpan.FromHours(1) };
 http.DefaultRequestHeaders.Add("x-api-key", apiKey);
 var csvPath = args[2];
+// ThumbDistance above which find-dupes flags a pair for a look. Measured on 1,099 Storage Saver pairs:
+// median 0.003, max 0.013. Random photo pairs from the same library: median 0.044, 1st percentile 0.022.
+const double LooksDifferent = 0.02;
 var archives = new Dictionary<string, ZipArchive>(StringComparer.OrdinalIgnoreCase);
 ZipArchive Open(string path) => archives.TryGetValue(path, out var a) ? a : archives[path] = ZipFile.OpenRead(path);
 
@@ -45,45 +48,45 @@ try
     {
         "analyze" => await Analyze(args[3..]),
         "upload" => await Upload(),
-        "find-dupes" => await FindDupes(args[2], args[3]),
-        _ => await RemoveDupes(args[2], args[3]),
+        "find-dupes" => await FindDupes(args[2]),
+        _ => await RemoveDupes(args[2]),
     };
 }
 finally { foreach (var a in archives.Values) a.Dispose(); }
 
-async Task<int> FindDupes(string resultsPath, string dupesPath)
+async Task<int> FindDupes(string dupesPath)
 {
-    var rows = ReadCsv(resultsPath);
-    // Live photo halves are left out: trashing one would orphan or permanently hide the other.
-    var uploaded = rows.Where(r => r.Status == "uploaded" && r.LivePair == "").Select(r => r.AssetId).ToHashSet();
-    Console.WriteLine($"{uploaded.Count:N0} uploaded files to check ({rows.Count(r => r.Status == "uploaded" && r.LivePair != ""):N0} live photo halves skipped)");
-
-    var (dupes, skipped) = MatchDupes(await AllImages(), uploaded);
-
+    var (dupes, skipped) = MatchDupes(await AllImages(), await MyId());
+    // Least similar first (unknown distance counts as least similar), so the pairs worth eyeballing are at the top.
+    dupes = dupes.OrderByDescending(d => double.IsNaN(d.ThumbDistance) ? double.MaxValue : d.ThumbDistance).ToList();
     using (var w = new StreamWriter(dupesPath, false, Encoding.UTF8))
     {
-        w.WriteLine("TakeoutAssetId,KeepAssetId,FileName,DateTimeOriginal,TakeoutSize,KeepSize");
+        w.WriteLine("RemoveAssetId,KeepAssetId,FileName,DateTimeOriginal,RemoveSize,KeepSize,ThumbDistance");
         foreach (var d in dupes)
-            w.WriteLine(string.Join(',', new[] { d.TakeoutId, d.KeepId, d.FileName, d.DateTimeOriginal, d.TakeoutSize.ToString(CultureInfo.InvariantCulture), d.KeepSize.ToString(CultureInfo.InvariantCulture) }.Select(Quote)));
+            w.WriteLine(string.Join(',', new[] { d.RemoveId, d.KeepId, d.FileName, d.DateTimeOriginal, d.RemoveSize.ToString(CultureInfo.InvariantCulture),
+                d.KeepSize.ToString(CultureInfo.InvariantCulture), double.IsNaN(d.ThumbDistance) ? "" : d.ThumbDistance.ToString("F4", CultureInfo.InvariantCulture) }.Select(Quote)));
     }
     Console.WriteLine($"{"duplicate",-20} {dupes.Count,8:N0} (written to {dupesPath})");
-    foreach (var (reason, n) in skipped.OrderBy(s => s.Key)) Console.WriteLine($"{reason,-20} {n,8:N0}");
+    foreach (var (reason, n) in skipped.OrderBy(s => s.Key)) Console.WriteLine($"{reason,-20} {n,8:N0} groups skipped");
+    var different = dupes.Count(d => d.ThumbDistance > LooksDifferent);
+    var unknown = dupes.Count(d => double.IsNaN(d.ThumbDistance));
+    if (different + unknown == 0)
+        Console.WriteLine($"gut check: all pairs have matching thumbnails (worst distance {dupes.FirstOrDefault()?.ThumbDistance ?? 0:F4})");
+    else
+        Console.WriteLine($"gut check: {different:N0} pairs have thumbnails that look different, {unknown:N0} couldn't be compared; they're at the top of {dupesPath}, check them in Immich");
     return 0;
 }
 
-async Task<int> RemoveDupes(string dupesPath, string resultsPath)
+async Task<int> RemoveDupes(string dupesPath)
 {
-    var rows = ReadCsv(resultsPath);
-    var uploadedRows = rows.Where(r => r.Status == "uploaded").ToDictionary(r => r.AssetId);
-    var images = (await AllImages()).Where(a => !a.IsTrashed).Select(a => a.Id).ToHashSet();
-
+    // Re-runs the match against the library as it is now and only trashes rows it still agrees with,
+    // so a stale or hand-edited list can't trash a photo whose better copy is gone or was never there.
+    var current = MatchDupes(await AllImages(), await MyId()).Item1.Select(d => (d.RemoveId, d.KeepId)).ToHashSet();
     var ids = new List<string>();
     foreach (var f in ParseCsv(dupesPath).Skip(1))
     {
-        // Guards against a stale or hand-edited list: only trash what this tool uploaded, and only while its better copy is still there.
-        if (f.Count < 2 || !uploadedRows.ContainsKey(f[0])) Console.Error.WriteLine($"skipped {string.Join(',', f)}: not an uploaded asset in {resultsPath}");
-        else if (f[0] == f[1] || !images.Contains(f[1])) Console.Error.WriteLine($"skipped {f[0]}: the copy to keep ({f[1]}) isn't on the server");
-        else ids.Add(f[0]);
+        if (f.Count >= 2 && current.Contains((f[0], f[1]))) ids.Add(f[0]);
+        else Console.Error.WriteLine($"skipped {string.Join(',', f)}: no longer a duplicate pair in Immich");
     }
 
     for (int i = 0; i < ids.Count; i += 100)
@@ -96,13 +99,14 @@ async Task<int> RemoveDupes(string dupesPath, string resultsPath)
         using var resp = await http.SendAsync(req);
         if (!resp.IsSuccessStatusCode)
             throw new HttpRequestException($"delete assets: {(int)resp.StatusCode} {await resp.Content.ReadAsStringAsync()}");
-        foreach (var id in batch) uploadedRows[id].Status = "duplicate-trashed";
-        WriteCsv(resultsPath, rows);
         Console.Write($"\rtrashed {i + batch.Length}/{ids.Count}   ");
     }
     Console.WriteLine();
     return 0;
 }
+
+// search/metadata also returns partners' assets; only the key owner's own photos are candidates.
+async Task<string> MyId() => (await http.GetFromJsonAsync<User>("users/me"))!.Id;
 
 async Task<List<Asset>> AllImages()
 {
@@ -122,28 +126,67 @@ async Task<List<Asset>> AllImages()
     return all;
 }
 
-// A Takeout upload is a duplicate when exactly one other asset of the same owner has the same original filename,
-// EXIF dimensions and EXIF capture time (to the stored precision), and is larger. Checksums can't be compared:
-// Storage Saver re-encodes the JPEG. Assets missing any key field never match, so EXIF-less screenshots can't pair up.
-static (List<Dupe>, Dictionary<string, int>) MatchDupes(List<Asset> assets, HashSet<string> uploaded)
+// Two of the owner's photos are the same picture when they share original filename, EXIF dimensions and EXIF capture
+// time (to the stored precision); checksums can't be compared, because Storage Saver re-encodes the JPEG. A group of
+// exactly two with different sizes yields the smaller as the duplicate. Assets missing a key field never group, so
+// EXIF-less screenshots can't pair up. Groups of three or more, or where the smaller copy is an Immich edit or a
+// live photo still (trashing it would strand its motion video), are skipped and counted.
+static (List<Dupe>, Dictionary<string, int>) MatchDupes(List<Asset> assets, string ownerId)
 {
     static string? Key(Asset a) => a is { IsTrashed: false, ExifInfo: { ExifImageWidth: int w, ExifImageHeight: int h, DateTimeOriginal: string d } }
-        ? $"{a.OwnerId}|{a.OriginalFileName}|{w}x{h}|{d}"
+        ? $"{a.OriginalFileName}|{w}x{h}|{d}"
         : null;
-    var keepers = assets.Where(a => !uploaded.Contains(a.Id) && Key(a) != null).ToLookup(a => Key(a)!);
     var dupes = new List<Dupe>();
     var skipped = new Dictionary<string, int>();
-    foreach (var a in assets.Where(a => uploaded.Contains(a.Id) && !a.IsTrashed))
+    foreach (var g in assets.Where(a => a.OwnerId == ownerId && Key(a) != null).GroupBy(a => Key(a)!).Where(g => g.Count() > 1))
     {
-        var k = Key(a);
-        List<Asset> matches = k == null ? [] : keepers[k].ToList();
-        var reason = k == null ? "no-exif-key" : matches.Count switch { 0 => "no-match", > 1 => "ambiguous", _ => null };
-        if (reason == null && !(a.ExifInfo!.FileSizeInByte is long mine && matches[0].ExifInfo!.FileSizeInByte is long theirs && mine < theirs))
-            reason = "not-smaller";
+        var pair = g.OrderBy(a => a.ExifInfo!.FileSizeInByte ?? long.MaxValue).ToList();
+        var reason = pair.Count > 2 ? "ambiguous"
+            : !(pair[0].ExifInfo!.FileSizeInByte is long small && pair[1].ExifInfo!.FileSizeInByte is long big && small < big) ? "same-size"
+            : pair[0].IsEdited ? "edited"
+            : pair[0].LivePhotoVideoId != null ? "live-photo"
+            : null;
         if (reason != null) skipped[reason] = skipped.GetValueOrDefault(reason) + 1;
-        else dupes.Add(new Dupe(a.Id, matches[0].Id, a.OriginalFileName, a.ExifInfo!.DateTimeOriginal!, a.ExifInfo.FileSizeInByte!.Value, matches[0].ExifInfo!.FileSizeInByte!.Value));
+        else dupes.Add(new Dupe(pair[0].Id, pair[1].Id, pair[0].OriginalFileName, pair[0].ExifInfo!.DateTimeOriginal!, pair[0].ExifInfo!.FileSizeInByte!.Value,
+            pair[1].ExifInfo!.FileSizeInByte!.Value, ThumbDistance(pair[0].Thumbhash, pair[1].Thumbhash)));
     }
     return (dupes, skipped);
+}
+
+// Gut check on a matched pair, from the thumbhash (https://evanw.github.io/thumbhash/) Immich already stores: the RMS
+// difference of the decoded colour (LPQ) DCT coefficients, which tracks the blurred-thumbnail pixel difference.
+// NaN when either hash is missing, malformed, or the two have different layouts.
+static double ThumbDistance(string? a, string? b)
+{
+    var (x, y) = (ThumbCoefficients(a), ThumbCoefficients(b));
+    if (x == null || y == null || x.Count != y.Count) return double.NaN;
+    return Math.Sqrt(x.Zip(y, (p, q) => (p - q) * (p - q)).Sum() / x.Count);
+}
+
+// Follows thumbHashToRGBA in the reference implementation up to the point where it has the DC and AC coefficients.
+static List<double>? ThumbCoefficients(string? b64)
+{
+    byte[] h;
+    try { h = Convert.FromBase64String(b64 ?? ""); } catch (FormatException) { return null; }
+    if (h.Length < 6) return null;
+    int h24 = h[0] | h[1] << 8 | h[2] << 16, h16 = h[3] | h[4] << 8;
+    bool alpha = h24 >> 23 != 0, landscape = h16 >> 15 != 0;
+    int lx = Math.Max(3, landscape ? (alpha ? 5 : 7) : h16 & 7), ly = Math.Max(3, landscape ? h16 & 7 : (alpha ? 5 : 7));
+    var c = new List<double> { (h24 & 63) / 63.0, ((h24 >> 6) & 63) / 31.5 - 1, ((h24 >> 12) & 63) / 31.5 - 1 };
+    int start = alpha ? 6 : 5, n = 0;
+    bool Channel(int nx, int ny, double scale)
+    {
+        for (int cy = 0; cy < ny; cy++)
+            for (int cx = cy > 0 ? 0 : 1; cx * ny < nx * (ny - cy); cx++, n++)
+            {
+                if (start + (n >> 1) >= h.Length) return false;
+                c.Add((((h[start + (n >> 1)] >> ((n & 1) << 2)) & 15) / 7.5 - 1) * scale);
+            }
+        return true;
+    }
+    return Channel(lx, ly, ((h24 >> 18) & 31) / 31.0)
+        && Channel(3, 3, ((h16 >> 3) & 63) / 63.0 * 1.25)
+        && Channel(3, 3, ((h16 >> 9) & 63) / 63.0 * 1.25) ? c : null;
 }
 
 async Task<int> Analyze(string[] zips)
@@ -411,20 +454,36 @@ static void SelfTest()
     Check(live[0].LivePair == "a/IMG_1.MOV" && live[1].LivePair == "a/IMG_1.HEIC", "live pair");
     Check(live[2].LivePair == "" && live[3].LivePair == "", "no pair across folders");
 
-    static Asset A(string id, string name, long size, string? date = "2024-09-10T14:05:29.451+00:00", string owner = "o", int w = 3072) =>
-        new(id, owner, name, false, new Exif(w, 4080, date, size));
+    static Asset A(string id, string name, long? size, string? date = "2024-09-10T14:05:29.451+00:00", string owner = "me", int w = 3072,
+        bool edited = false, string? live = null) =>
+        new(id, owner, name, false, edited, live, new Exif(w, 4080, date, size));
     var (dupes, skipped) = MatchDupes(
     [
-        A("old1", "a.jpg", 2_000_000), A("new1", "a.jpg", 800_000),                          // duplicate
-        A("old2", "b.jpg", 900_000), A("new2", "b.jpg", 1_000_000),                          // Takeout copy is larger
+        A("new1", "a.jpg", 800_000), A("old1", "a.jpg", 2_000_000),                          // duplicate, smaller listed first
+        A("old2", "b.jpg", 1_000_000), A("new2", "b.jpg", 1_000_000),                        // same size
         A("old3", "c.jpg", 2_000_000, date: null), A("new3", "c.jpg", 800_000, date: null),  // no EXIF date
-        A("old4", "d.jpg", 2_000_000), A("old4b", "d.jpg", 2_000_000), A("new4", "d.jpg", 800_000), // two candidates
-        A("old5", "e.jpg", 2_000_000, owner: "partner"), A("new5", "e.jpg", 800_000),        // someone else's copy
+        A("old4", "d.jpg", 2_000_000), A("old4b", "d.jpg", 2_000_000), A("new4", "d.jpg", 800_000), // three copies
+        A("old5", "e.jpg", 2_000_000, owner: "partner"), A("new5", "e.jpg", 800_000),        // partner's copy
         A("old6", "f.jpg", 2_000_000, w: 4000), A("new6", "f.jpg", 800_000),                 // different dimensions
         A("old7", "g-edited.jpg", 2_000_000), A("new7", "g.jpg", 800_000),                   // different name
-    ], ["new1", "new2", "new3", "new4", "new5", "new6", "new7"]);
-    Check(dupes is [{ TakeoutId: "new1", KeepId: "old1" }], "only the exact match is a duplicate");
-    Check(skipped["not-smaller"] == 1 && skipped["no-exif-key"] == 1 && skipped["ambiguous"] == 1 && skipped["no-match"] == 3, "skip reasons");
+        A("old8", "h.jpg", 2_000_000), A("new8", "h.jpg", 800_000, edited: true),            // smaller is an Immich edit
+        A("old9", "i.jpg", 2_000_000), A("new9", "i.jpg", 800_000, live: "vid9"),            // smaller is a live photo still
+        A("old10", "j.jpg", null), A("new10", "j.jpg", 800_000),                             // size unknown
+    ], "me");
+    Check(dupes is [{ RemoveId: "new1", KeepId: "old1" }], "only the exact match is a duplicate");
+    Check(skipped is { Count: 4 } && skipped["same-size"] == 2 && skipped["ambiguous"] == 1 && skipped["edited"] == 1 && skipped["live-photo"] == 1, "skip reasons");
+
+    // Arbitrary bytes under a header that says portrait, no alpha, 3x7 luma: 14 luma + 2x5 chroma AC nibbles = 12 bytes after the 5-byte header.
+    var th = new byte[17];
+    new Random(1).NextBytes(th);
+    th[2] &= 0x7f; th[4] &= 0x7f; th[3] = (byte)((th[3] & ~7) | 3);
+    var near = (byte[])th.Clone(); near[16] ^= 0x10;   // lowest bit of the last chroma nibble
+    var far = (byte[])th.Clone(); for (int i = 5; i < far.Length; i++) far[i] ^= 0x88;
+    string B(byte[] b) => Convert.ToBase64String(b);
+    Check(ThumbDistance(B(th), B(th)) == 0, "same hash");
+    Check(ThumbDistance(B(th), B(near)) is > 0 and < LooksDifferent, "near hash");
+    Check(ThumbDistance(B(th), B(far)) > LooksDifferent, "far hash");
+    Check(double.IsNaN(ThumbDistance(B(th), B(th[..10]))) && double.IsNaN(ThumbDistance(null, B(th))) && double.IsNaN(ThumbDistance("!", B(th))), "unusable hash");
     Console.WriteLine("ok");
 
     static void Check(bool ok, string what) { if (!ok) throw new Exception("selftest failed: " + what); }
@@ -443,6 +502,7 @@ record CheckResult(string Id, string Action, string? Reason, string? AssetId, bo
 record UploadResult(string Id, string Status);
 record SearchResponse(SearchPage Assets);
 record SearchPage(List<Asset> Items, string? NextPage);
-record Asset(string Id, string OwnerId, string OriginalFileName, bool IsTrashed, Exif? ExifInfo);
+record Asset(string Id, string OwnerId, string OriginalFileName, bool IsTrashed, bool IsEdited, string? LivePhotoVideoId, Exif? ExifInfo, string? Thumbhash = null);
+record User(string Id);
 record Exif(int? ExifImageWidth, int? ExifImageHeight, string? DateTimeOriginal, long? FileSizeInByte);
-record Dupe(string TakeoutId, string KeepId, string FileName, string DateTimeOriginal, long TakeoutSize, long KeepSize);
+record Dupe(string RemoveId, string KeepId, string FileName, string DateTimeOriginal, long RemoveSize, long KeepSize, double ThumbDistance);
