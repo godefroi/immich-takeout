@@ -70,9 +70,9 @@ async Task<int> FindDupes(string dupesPath)
     foreach (var (reason, n) in skipped.OrderBy(s => s.Key)) Console.WriteLine($"{reason,-20} {n,8:N0} groups skipped");
     var different = dupes.Count(d => d.ThumbDistance > LooksDifferent);
     var unknown = dupes.Count(d => double.IsNaN(d.ThumbDistance));
-    if (different + unknown == 0)
-        Console.WriteLine($"gut check: all pairs have matching thumbnails (worst distance {dupes.FirstOrDefault()?.ThumbDistance ?? 0:F4})");
-    else
+    if (dupes.Count > 0 && different + unknown == 0)
+        Console.WriteLine($"gut check: all pairs have matching thumbnails (worst distance {dupes[0].ThumbDistance:F4})");
+    else if (different + unknown > 0)
         Console.WriteLine($"gut check: {different:N0} pairs have thumbnails that look different, {unknown:N0} couldn't be compared; they're at the top of {dupesPath}, check them in Immich");
     return 0;
 }
